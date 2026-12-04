@@ -77,10 +77,12 @@ class LockOverlayActivity : FragmentActivity() {
     private var targetPackage: String? = null
     private var targetAppName by mutableStateOf("Application")
     private var targetAppIconBitmap by mutableStateOf<ImageBitmap?>(null)
+    private var sessionNonce by mutableStateOf(0)
 
     private lateinit var executor: Executor
     private var biometricPrompt: BiometricPrompt? = null
     private var isAuthenticating: Boolean = false
+    private var isSuppressingCancelCallback: Boolean = false
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -89,6 +91,7 @@ class LockOverlayActivity : FragmentActivity() {
         if (!newPkg.isNullOrEmpty()) {
             targetPackage = newPkg
             activeTargetPackage = newPkg
+            sessionNonce++
             loadAppMetadata(newPkg)
         }
     }
@@ -156,6 +159,7 @@ class LockOverlayActivity : FragmentActivity() {
 
                 if (settings.authType == AuthType.CUSTOM_PIN && settings.isCustomPinSet) {
                     CustomPinOverlayContent(
+                        sessionNonce = sessionNonce,
                         appName = targetAppName,
                         appIconBitmap = targetAppIconBitmap,
                         designStyle = designStyle,
@@ -196,16 +200,32 @@ class LockOverlayActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        window.decorView.post {
+        isSuppressingCancelCallback = false
+        window.decorView.postOnAnimation {
             com.samsung.oneui.applock.service.InstantShieldOverlay.dismiss()
         }
         val settings = prefsManager.settingsFlow.value
-        if (!isAuthenticating) {
+        if (!isAuthenticating && targetPackage != null) {
             // Trigger biometrics in SYSTEM_CREDENTIAL mode, or in CUSTOM_PIN mode if biometrics enabled
             if (settings.authType == AuthType.SYSTEM_CREDENTIAL ||
                 (settings.authType == AuthType.CUSTOM_PIN && settings.useBiometricWithCustomPin)) {
                 triggerBiometricPrompt()
             }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (isAuthenticating) {
+            isSuppressingCancelCallback = true
+            try {
+                biometricPrompt?.cancelAuthentication()
+            } catch (_: Exception) {
+            }
+            isAuthenticating = false
+        }
+        if (activeTargetPackage == targetPackage) {
+            activeTargetPackage = null
         }
     }
 
@@ -244,6 +264,11 @@ class LockOverlayActivity : FragmentActivity() {
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     super.onAuthenticationError(errorCode, errString)
                     isAuthenticating = false
+                    val suppressed = isSuppressingCancelCallback
+                    isSuppressingCancelCallback = false
+                    if (suppressed && errorCode == BiometricPrompt.ERROR_CANCELED) {
+                        return
+                    }
                     Log.d(TAG, "Biometric authentication error $errorCode: $errString")
 
                     val settings = prefsManager.settingsFlow.value
@@ -327,7 +352,8 @@ class LockOverlayActivity : FragmentActivity() {
         if (activeTargetPackage == targetPackage) {
             activeTargetPackage = null
         }
-        finish()
+        // Keep the singleInstance Activity + ComposeView warm in background instead of cold-destroying it
+        moveTaskToBack(true)
         if (Build.VERSION.SDK_INT >= 34) {
             overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
         } else {
@@ -350,6 +376,7 @@ class LockOverlayActivity : FragmentActivity() {
 
 @Composable
 private fun CustomPinOverlayContent(
+    sessionNonce: Int,
     appName: String,
     appIconBitmap: ImageBitmap?,
     designStyle: LockDesignStyle,
@@ -362,9 +389,9 @@ private fun CustomPinOverlayContent(
     onPinEntered: (String) -> Boolean,
     onBiometricPress: () -> Unit
 ) {
-    var pinInput by remember { mutableStateOf("") }
-    var isError by remember { mutableStateOf(false) }
-    var remainingLockout by remember { mutableStateOf(getLockoutSeconds()) }
+    var pinInput by remember(sessionNonce) { mutableStateOf("") }
+    var isError by remember(sessionNonce) { mutableStateOf(false) }
+    var remainingLockout by remember(sessionNonce) { mutableStateOf(getLockoutSeconds()) }
 
     LaunchedEffect(Unit) {
         while (true) {

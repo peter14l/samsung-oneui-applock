@@ -54,8 +54,6 @@
             android:theme="@style/Theme.OneUIAppLock.Overlay"
             android:launchMode="singleInstance"
             android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:finishOnTaskLaunch="true"
             android:stateNotNeeded="true"
             android:windowSoftInputMode="adjustNothing" />
 

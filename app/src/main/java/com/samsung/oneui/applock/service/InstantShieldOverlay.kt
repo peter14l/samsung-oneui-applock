@@ -87,7 +87,7 @@ object InstantShieldOverlay {
         try {
             val wm = view.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             if (view.isAttachedToWindow) {
-                wm?.removeViewImmediate(view)
+                wm?.removeView(view)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to remove instant shield overlay", e)
