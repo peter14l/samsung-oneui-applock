@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
@@ -13,6 +14,7 @@ import com.samsung.oneui.applock.data.model.LockDesignStyle
 import com.samsung.oneui.applock.data.model.RelockPolicy
 import com.samsung.oneui.applock.data.pref.EncryptedPreferencesManager
 import com.samsung.oneui.applock.ui.lock.LockOverlayActivity
+import com.samsung.oneui.applock.util.AppMetadataCache
 import com.samsung.oneui.applock.util.SystemPackageFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +46,8 @@ class AppLockAccessibilityService : AccessibilityService() {
     private var lockDesignStyle: LockDesignStyle = LockDesignStyle.DYNAMIC_THUMB
 
     private var lastForegroundPackage: String? = null
+    private var lastInterceptedPackage: String? = null
+    private var lastInterceptedElapsedMs: Long = 0L
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -69,11 +73,12 @@ class AppLockAccessibilityService : AccessibilityService() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        // Sync locked packages via Flow
+        // Sync locked packages via Flow and pre-warm icon/label cache off the main thread
         serviceScope.launch {
             prefsManager.lockedPackagesFlow.collectLatest { set ->
                 lockedPackagesSnapshot = set
                 updateDynamicPackageNames(set)
+                AppMetadataCache.prewarmPackages(this@AppLockAccessibilityService, set)
             }
         }
 
@@ -121,12 +126,17 @@ class AppLockAccessibilityService : AccessibilityService() {
 
         val eventPackage = event.packageName?.toString() ?: return
 
-        // Ignore our own package and system packages
+        // Do not relock active foreground app on transient system UI (notification shade, volume, biometrics)
+        if (systemPackageFilter.isTransientSystemUi(eventPackage)) {
+            return
+        }
+
+        // Ignore launchers / other ignored packages, but relock previous app if IMMEDIATE policy is active
         if (systemPackageFilter.isSystemOrIgnored(eventPackage)) {
-            // If user left a locked app and relock policy is IMMEDIATE, relock it
             if (relockPolicy == RelockPolicy.IMMEDIATE && lastForegroundPackage != null && lastForegroundPackage != eventPackage) {
                 prefsManager.lockPackageSession(lastForegroundPackage!!)
             }
+            lastForegroundPackage = eventPackage
             return
         }
 
@@ -147,6 +157,16 @@ class AppLockAccessibilityService : AccessibilityService() {
             if (prefsManager.isSessionUnlocked(eventPackage)) {
                 return
             }
+
+            // Debounce rapid duplicate window events for the same package
+            val now = SystemClock.elapsedRealtime()
+            if (LockOverlayActivity.isActiveFor(eventPackage) ||
+                (eventPackage == lastInterceptedPackage && (now - lastInterceptedElapsedMs) < INTERCEPT_DEBOUNCE_MS)
+            ) {
+                return
+            }
+            lastInterceptedPackage = eventPackage
+            lastInterceptedElapsedMs = now
 
             InstantShieldOverlay.show(this, lockDesignStyle)
             launchLockOverlay(eventPackage)
@@ -188,6 +208,7 @@ class AppLockAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AppLockA11yService"
+        private const val INTERCEPT_DEBOUNCE_MS = 350L
 
         @Volatile
         var instance: AppLockAccessibilityService? = null

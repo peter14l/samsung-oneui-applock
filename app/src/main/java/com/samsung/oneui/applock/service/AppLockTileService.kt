@@ -1,5 +1,7 @@
 package com.samsung.oneui.applock.service
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.service.quicksettings.Tile
@@ -8,6 +10,7 @@ import android.util.Log
 import com.samsung.oneui.applock.R
 import com.samsung.oneui.applock.data.model.InterceptionEngine
 import com.samsung.oneui.applock.data.pref.EncryptedPreferencesManager
+import com.samsung.oneui.applock.ui.main.MainActivity
 import com.samsung.oneui.applock.util.PermissionHelper
 
 /**
@@ -33,6 +36,17 @@ class AppLockTileService : TileService() {
         super.onClick()
         val settings = prefsManager.settingsFlow.value
         val currentEnabled = settings.masterLockEnabled
+
+        // Require authentication via MainActivity before pausing protection when Self-Lock is active
+        if (currentEnabled && settings.isSelfLockEnabled) {
+            val authIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            launchActivityAndCollapse(authIntent)
+            Log.i(TAG, "Quick Settings Tile pause blocked by Self-Lock: opening authentication")
+            return
+        }
+
         val newEnabled = !currentEnabled
         prefsManager.setMasterLockEnabled(newEnabled)
 
@@ -56,26 +70,29 @@ class AppLockTileService : TileService() {
                 if (PermissionHelper.hasWriteSecureSettings(this)) {
                     PermissionHelper.setAccessibilityServiceViaSecureSettings(this, true)
                 } else if (!PermissionHelper.isAccessibilityServiceEnabled(this)) {
-                    val intent = PermissionHelper.getAccessibilitySettingsIntent()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        startActivityAndCollapse(
-                            android.app.PendingIntent.getActivity(
-                                this,
-                                0,
-                                intent,
-                                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                            )
-                        )
-                    } else {
-                        @Suppress("DEPRECATION")
-                        startActivityAndCollapse(intent)
-                    }
+                    launchActivityAndCollapse(PermissionHelper.getAccessibilitySettingsIntent())
                 }
             }
         }
 
         updateTileState(newEnabled)
         Log.i(TAG, "Quick Settings Tile clicked: Master lock set to $newEnabled (Engine: ${settings.interceptionEngine})")
+    }
+
+    private fun launchActivityAndCollapse(intent: Intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startActivityAndCollapse(
+                PendingIntent.getActivity(
+                    this,
+                    intent.component?.className?.hashCode() ?: 0,
+                    intent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
     }
 
     private fun updateTileState(isActive: Boolean) {

@@ -163,7 +163,7 @@ Generated APKs will be located under `app/build/outputs/apk/release/`.
 
 ## 🔒 Security & Privacy
 
-- **No Network Permissions:** `android.permission.INTERNET` is **NOT** declared in `AndroidManifest.xml`. Zero telemetry, zero analytics, zero data leaving your device.
+- **Minimal Network Usage (Updater Only):** `android.permission.INTERNET` and `android.permission.REQUEST_INSTALL_PACKAGES` are declared solely for checking and installing signed app updates from the project's Cloudflare R2 release bucket. Zero telemetry, zero analytics, and zero personal data ever leave your device.
 - **Hardware Keystore:** AES keys are bound to the Android Keystore hardware security module (StrongBox / TEE).
 - **Direct Biometrics:** Biometric credentials never pass through app memory; authentication is handled solely by the OS `BiometricPrompt`.
 

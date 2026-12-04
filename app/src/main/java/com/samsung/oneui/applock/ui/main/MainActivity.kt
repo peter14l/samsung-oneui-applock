@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +34,7 @@ class MainActivity : FragmentActivity() {
     private var isAuthenticating: Boolean = false
 
     private var isSelfAuthenticated by mutableStateOf(false)
+    private var isNavigatingToSystemSettings = false
 
     private val postNotificationsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -62,22 +64,25 @@ class MainActivity : FragmentActivity() {
         executor = ContextCompat.getMainExecutor(this)
         setupBiometricPrompt()
 
-        // If back is pressed while not authenticated, cleanly exit to Home
+        // Cleanly exit when back is pressed
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (!isSelfAuthenticated && viewModel.settings.value.isSelfLockEnabled) {
-                    finish()
-                } else {
-                    finish()
-                }
+                finish()
             }
         })
 
         setContent {
             SamsungOneUIAppLockTheme {
                 val settings by viewModel.settings.collectAsState()
+                val canAccessDashboard = !settings.isSelfLockEnabled || isSelfAuthenticated
 
-                if (settings.isSelfLockEnabled && !isSelfAuthenticated) {
+                LaunchedEffect(canAccessDashboard) {
+                    if (canAccessDashboard) {
+                        viewModel.onAuthenticated()
+                    }
+                }
+
+                if (!canAccessDashboard) {
                     AppLockSelfAuthScreen(
                         settings = settings,
                         getLockoutSeconds = { prefsManager.getRemainingLockoutSeconds() },
@@ -96,73 +101,54 @@ class MainActivity : FragmentActivity() {
                     MainScreen(
                         viewModel = viewModel,
                         onEnableAccessibility = {
-                            try {
-                                startActivity(PermissionHelper.getAccessibilitySettingsIntent())
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to open Accessibility Settings", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getAccessibilitySettingsIntent(), "Unable to open Accessibility Settings")
                         },
                         onEnableUsageAccess = {
-                            try {
-                                startActivity(PermissionHelper.getUsageAccessSettingsIntent())
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to open Usage Access Settings", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getUsageAccessSettingsIntent(), "Unable to open Usage Access Settings")
                         },
                         onEnableAppearOnTop = {
-                            try {
-                                startActivity(PermissionHelper.getAppearOnTopSettingsIntent(this))
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to open Appear on Top Settings", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getAppearOnTopSettingsIntent(this), "Unable to open Appear on Top Settings")
                         },
                         onEnableNotificationListener = {
-                            try {
-                                startActivity(PermissionHelper.getNotificationListenerSettingsIntent())
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to open Notification Access Settings", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getNotificationListenerSettingsIntent(), "Unable to open Notification Access Settings")
                         },
                         onRequestPostNotifications = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                isNavigatingToSystemSettings = true
                                 postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
                         },
                         onEnableBatteryOptimization = {
-                            try {
-                                startActivity(PermissionHelper.getBatteryOptimizationSettingsIntent(this))
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to request battery optimization ignore", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getBatteryOptimizationSettingsIntent(this), "Unable to request battery optimization ignore")
                         },
                         onEnableDeviceAdmin = {
                             if (PermissionHelper.isDeviceAdminActive(this)) {
                                 try {
+                                    isNavigatingToSystemSettings = true
                                     startActivity(PermissionHelper.getDeviceAdminSettingsIntent())
                                     Toast.makeText(this, "Anti-uninstall is active. Manage in Settings > Device admin apps", Toast.LENGTH_LONG).show()
                                 } catch (e: Exception) {
+                                    isNavigatingToSystemSettings = false
                                     PermissionHelper.deactivateDeviceAdmin(this)
                                     viewModel.refreshPermissionState()
                                 }
                             } else {
                                 try {
+                                    isNavigatingToSystemSettings = true
                                     val intent = PermissionHelper.getDeviceAdminActivationIntent(this)
                                     deviceAdminLauncher.launch(intent)
                                 } catch (e: Exception) {
                                     try {
                                         startActivity(PermissionHelper.getDeviceAdminActivationIntent(this))
                                     } catch (e2: Exception) {
+                                        isNavigatingToSystemSettings = false
                                         Toast.makeText(this, "Unable to request Device Administrator", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             }
                         },
                         onOpenRestrictedSettingsHelp = {
-                            try {
-                                startActivity(PermissionHelper.getAppDetailsSettingsIntent(this))
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "Unable to open App Info", Toast.LENGTH_SHORT).show()
-                            }
+                            launchSystemSettings(PermissionHelper.getAppDetailsSettingsIntent(this), "Unable to open App Info")
                         }
                     )
                 }
@@ -172,6 +158,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isNavigatingToSystemSettings = false
         viewModel.refreshPermissionState()
 
         val settings = viewModel.settings.value
@@ -185,11 +172,24 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (isNavigatingToSystemSettings) {
+            return
+        }
         val settings = viewModel.settings.value
         // If immediate relock or closing app, require authentication next time
         if (settings.relockPolicy == RelockPolicy.IMMEDIATE || settings.isSelfLockEnabled) {
             isSelfAuthenticated = false
             prefsManager.lockPackageSession(packageName)
+        }
+    }
+
+    private fun launchSystemSettings(intent: android.content.Intent, errorMsg: String) {
+        try {
+            isNavigatingToSystemSettings = true
+            startActivity(intent)
+        } catch (e: Exception) {
+            isNavigatingToSystemSettings = false
+            Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
         }
     }
 

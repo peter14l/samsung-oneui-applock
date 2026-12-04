@@ -1,8 +1,6 @@
 package com.samsung.oneui.applock.ui.lock
 
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -53,26 +51,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.toBitmap
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import com.samsung.oneui.applock.data.model.AuthType
 import com.samsung.oneui.applock.data.model.LockDesignStyle
 import com.samsung.oneui.applock.data.pref.EncryptedPreferencesManager
-import com.samsung.oneui.applock.ui.theme.OneUIBlue
-import com.samsung.oneui.applock.ui.theme.OneUIDarkBackground
-import com.samsung.oneui.applock.ui.theme.OneUILightBackground
 import com.samsung.oneui.applock.ui.theme.OneUIPillRadius
 import com.samsung.oneui.applock.ui.theme.SamsungOneUIAppLockTheme
-import com.samsung.oneui.applock.util.PermissionHelper
+import com.samsung.oneui.applock.util.AppMetadataCache
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executor
 
 class LockOverlayActivity : FragmentActivity() {
@@ -80,7 +76,7 @@ class LockOverlayActivity : FragmentActivity() {
     private lateinit var prefsManager: EncryptedPreferencesManager
     private var targetPackage: String? = null
     private var targetAppName by mutableStateOf("Application")
-    private var targetAppIcon by mutableStateOf<Drawable?>(null)
+    private var targetAppIconBitmap by mutableStateOf<ImageBitmap?>(null)
 
     private lateinit var executor: Executor
     private var biometricPrompt: BiometricPrompt? = null
@@ -92,6 +88,7 @@ class LockOverlayActivity : FragmentActivity() {
         val newPkg = intent.getStringExtra(EXTRA_TARGET_PACKAGE)
         if (!newPkg.isNullOrEmpty()) {
             targetPackage = newPkg
+            activeTargetPackage = newPkg
             loadAppMetadata(newPkg)
         }
     }
@@ -116,6 +113,7 @@ class LockOverlayActivity : FragmentActivity() {
             return
         }
 
+        activeTargetPackage = targetPackage
         loadAppMetadata(targetPackage!!)
 
         executor = ContextCompat.getMainExecutor(this)
@@ -136,7 +134,12 @@ class LockOverlayActivity : FragmentActivity() {
 
             SamsungOneUIAppLockTheme(darkTheme = isDark, dynamicColor = useDynamic) {
                 val palette = rememberLockStylePalette(designStyle, isDark)
-                val biometricStatus = remember { PermissionHelper.getBiometricStatusLabel(this) }
+                var biometricStatus by remember {
+                    mutableStateOf(AppMetadataCache.getCachedBiometricStatus(this@LockOverlayActivity))
+                }
+                LaunchedEffect(Unit) {
+                    biometricStatus = AppMetadataCache.refreshBiometricStatusAsync(this@LockOverlayActivity)
+                }
 
                 // Ensure status and nav bars are fully opaque solid
                 val window = this.window
@@ -154,7 +157,7 @@ class LockOverlayActivity : FragmentActivity() {
                 if (settings.authType == AuthType.CUSTOM_PIN && settings.isCustomPinSet) {
                     CustomPinOverlayContent(
                         appName = targetAppName,
-                        appIcon = targetAppIcon,
+                        appIconBitmap = targetAppIconBitmap,
                         designStyle = designStyle,
                         palette = palette,
                         isDark = isDark,
@@ -180,7 +183,7 @@ class LockOverlayActivity : FragmentActivity() {
                 } else {
                     SystemCredentialOverlayContent(
                         appName = targetAppName,
-                        appIcon = targetAppIcon,
+                        appIconBitmap = targetAppIconBitmap,
                         designStyle = designStyle,
                         palette = palette,
                         biometricStatus = biometricStatus,
@@ -207,19 +210,20 @@ class LockOverlayActivity : FragmentActivity() {
     }
 
     private fun loadAppMetadata(pkg: String) {
-        try {
-            val pm = packageManager
-            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getApplicationInfo(pkg, 0)
+        val cached = AppMetadataCache.get(pkg)
+        if (cached != null) {
+            targetAppName = cached.appName
+            targetAppIconBitmap = cached.iconBitmap
+            return
+        }
+        targetAppName = pkg
+        targetAppIconBitmap = null
+        lifecycleScope.launch {
+            val loaded = AppMetadataCache.getOrLoad(this@LockOverlayActivity, pkg)
+            if (targetPackage == pkg) {
+                targetAppName = loaded.appName
+                targetAppIconBitmap = loaded.iconBitmap
             }
-            targetAppName = pm.getApplicationLabel(appInfo).toString()
-            targetAppIcon = pm.getApplicationIcon(appInfo)
-        } catch (e: Exception) {
-            targetAppName = pkg
-            targetAppIcon = null
         }
     }
 
@@ -313,10 +317,16 @@ class LockOverlayActivity : FragmentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (activeTargetPackage == targetPackage) {
+            activeTargetPackage = null
+        }
         com.samsung.oneui.applock.service.InstantShieldOverlay.dismiss()
     }
 
     private fun finishWithZeroAnimation() {
+        if (activeTargetPackage == targetPackage) {
+            activeTargetPackage = null
+        }
         finish()
         if (Build.VERSION.SDK_INT >= 34) {
             overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
@@ -329,13 +339,19 @@ class LockOverlayActivity : FragmentActivity() {
     companion object {
         const val EXTRA_TARGET_PACKAGE = "extra_target_package"
         private const val TAG = "LockOverlayActivity"
+
+        @Volatile
+        var activeTargetPackage: String? = null
+            private set
+
+        fun isActiveFor(packageName: String): Boolean = activeTargetPackage == packageName
     }
 }
 
 @Composable
 private fun CustomPinOverlayContent(
     appName: String,
-    appIcon: Drawable?,
+    appIconBitmap: ImageBitmap?,
     designStyle: LockDesignStyle,
     palette: LockStylePalette,
     isDark: Boolean,
@@ -400,7 +416,7 @@ private fun CustomPinOverlayContent(
             verticalArrangement = Arrangement.Center
         ) {
             AppSquircleIconBadge(
-                icon = appIcon,
+                iconBitmap = appIconBitmap,
                 name = appName,
                 designStyle = designStyle,
                 accentColor = palette.accent,
@@ -480,7 +496,7 @@ private fun CustomPinOverlayContent(
 @Composable
 private fun SystemCredentialOverlayContent(
     appName: String,
-    appIcon: Drawable?,
+    appIconBitmap: ImageBitmap?,
     designStyle: LockDesignStyle,
     palette: LockStylePalette,
     biometricStatus: String,
@@ -502,7 +518,7 @@ private fun SystemCredentialOverlayContent(
             verticalArrangement = Arrangement.Center
         ) {
             AppSquircleIconBadge(
-                icon = appIcon,
+                iconBitmap = appIconBitmap,
                 name = appName,
                 designStyle = designStyle,
                 accentColor = palette.accent,
@@ -616,7 +632,7 @@ private fun SystemCredentialOverlayContent(
 
 @Composable
 private fun AppSquircleIconBadge(
-    icon: Drawable?,
+    iconBitmap: ImageBitmap?,
     name: String,
     designStyle: LockDesignStyle,
     accentColor: Color,
@@ -642,24 +658,15 @@ private fun AppSquircleIconBadge(
         modifier = ringModifier,
         contentAlignment = Alignment.Center
     ) {
-        if (icon != null) {
-            val bitmap = remember(icon) {
-                try {
-                    icon.toBitmap(width = 160, height = 160).asImageBitmap()
-                } catch (e: Exception) {
-                    null
-                }
-            }
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = name,
-                    modifier = Modifier
-                        .size(72.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                )
-                return
-            }
+        if (iconBitmap != null) {
+            Image(
+                bitmap = iconBitmap,
+                contentDescription = name,
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(18.dp))
+            )
+            return
         }
 
         Surface(

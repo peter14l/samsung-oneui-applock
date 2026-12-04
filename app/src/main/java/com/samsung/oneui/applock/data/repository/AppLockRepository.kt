@@ -71,6 +71,8 @@ class AppLockRepository(private val context: Context) {
                 }
                 val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
 
+                com.samsung.oneui.applock.util.AppMetadataCache.put(pkg, label, iconBitmap)
+
                 AppInfo(
                     packageName = pkg,
                     appName = label,

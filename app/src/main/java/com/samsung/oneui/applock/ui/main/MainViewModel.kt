@@ -47,6 +47,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
+    @Volatile
+    private var hasLoadedInitialData = false
+
     val displayedApps: StateFlow<List<AppInfo>> = combine(
         _rawApps,
         _searchQuery,
@@ -82,9 +85,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     init {
-        loadInstalledApps()
         refreshPermissionState()
-        silentCheckForUpdates()
 
         // Sync UsageService with engine state
         viewModelScope.launch {
@@ -97,6 +98,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun onAuthenticated() {
+        if (hasLoadedInitialData) return
+        hasLoadedInitialData = true
+        loadInstalledApps()
+        silentCheckForUpdates()
     }
 
     fun refreshPermissionState() {

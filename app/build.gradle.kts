@@ -50,12 +50,10 @@ android {
                 storePassword = keystorePassword
                 this.keyAlias = keyAlias
                 this.keyPassword = keyPassword ?: keystorePassword
-            } else {
-                val debug = getByName("debug")
-                storeFile = debug.storeFile
-                storePassword = debug.storePassword
-                this.keyAlias = debug.keyAlias
-                this.keyPassword = debug.keyPassword
+            } else if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }) {
+                throw org.gradle.api.GradleException(
+                    "Release signing credentials missing. Provide RELEASE_KEYSTORE_FILE, RELEASE_KEYSTORE_PASSWORD, and RELEASE_KEY_ALIAS."
+                )
             }
         }
     }
@@ -111,7 +109,7 @@ android {
     }
 
     lint {
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
         abortOnError = false
     }
 }

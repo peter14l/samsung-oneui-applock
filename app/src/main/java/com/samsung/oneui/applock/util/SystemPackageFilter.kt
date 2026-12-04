@@ -8,9 +8,13 @@ import android.os.Build
 class SystemPackageFilter(private val context: Context) {
 
     private val packageManager: PackageManager = context.packageManager
-    private val cachedLauncherPackages = mutableSetOf<String>()
+    @Volatile
+    private var cachedLauncherPackages: Set<String> = emptySet()
+
+    @Volatile
     private var lastQueryTime = 0L
 
+    @Synchronized
     fun getLauncherPackages(): Set<String> {
         val now = System.currentTimeMillis()
         if (cachedLauncherPackages.isNotEmpty() && (now - lastQueryTime < 60_000)) {
@@ -31,45 +35,48 @@ class SystemPackageFilter(private val context: Context) {
             packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
         }
 
-        cachedLauncherPackages.clear()
+        val updated = HashSet<String>(resolveInfos.size + 5)
         for (info in resolveInfos) {
-            info.activityInfo?.packageName?.let { cachedLauncherPackages.add(it) }
+            info.activityInfo?.packageName?.let { updated.add(it) }
         }
 
         // Add common OEM launchers (Samsung, Motorola, AOSP, Pixel)
-        cachedLauncherPackages.add("com.sec.android.app.launcher")
-        cachedLauncherPackages.add("com.motorola.launcher3")
-        cachedLauncherPackages.add("com.motorola.launcherconfig")
-        cachedLauncherPackages.add("com.android.launcher3")
-        cachedLauncherPackages.add("com.google.android.apps.nexuslauncher")
+        updated.add("com.sec.android.app.launcher")
+        updated.add("com.motorola.launcher3")
+        updated.add("com.motorola.launcherconfig")
+        updated.add("com.android.launcher3")
+        updated.add("com.google.android.apps.nexuslauncher")
 
+        cachedLauncherPackages = updated
         lastQueryTime = now
-        return cachedLauncherPackages
+        return updated
     }
 
-    fun isSystemOrIgnored(packageName: String): Boolean {
+    /**
+     * Transient system overlays (notification shade, volume slider, biometric sheet,
+     * permission dialogs, share sheets, in-call UI) that should NOT trigger immediate relock
+     * of the currently active app.
+     */
+    fun isTransientSystemUi(packageName: String): Boolean {
         if (packageName == context.packageName) return true
         if (packageName == "com.android.systemui") return true
         if (packageName == "android") return true
         if (packageName.startsWith("com.samsung.android.biometrics")) return true
-        if (packageName.startsWith("com.samsung.android.app.cocktailbarservice")) return true // Edge panel
-
-        // Ignore system permission controller dialogs
+        if (packageName.startsWith("com.samsung.android.app.cocktailbarservice")) return true
         if (packageName.startsWith("com.android.permissioncontroller") ||
             packageName.startsWith("com.google.android.permissioncontroller")) return true
-
-        // Ignore transient system file & photo pickers to avoid locking parent apps mid-task
         if (packageName == "com.android.documentsui") return true
         if (packageName == "com.google.android.providers.media.module") return true
         if (packageName.startsWith("com.sec.android.app.myfiles")) return true
-
-        // Ignore transient share sheets and in-call UIs to prevent premature immediate relock
         if (packageName == "com.android.intentresolver") return true
         if (packageName == "com.android.incallui" ||
             packageName == "com.samsung.android.incallui" ||
             packageName == "com.google.android.dialer") return true
+        return false
+    }
 
-        val launchers = getLauncherPackages()
-        return launchers.contains(packageName)
+    fun isSystemOrIgnored(packageName: String): Boolean {
+        if (isTransientSystemUi(packageName)) return true
+        return getLauncherPackages().contains(packageName)
     }
 }

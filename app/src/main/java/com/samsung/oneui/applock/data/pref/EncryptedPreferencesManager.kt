@@ -1,9 +1,8 @@
 package com.samsung.oneui.applock.data.pref
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -27,6 +26,10 @@ class EncryptedPreferencesManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
 
+    @Volatile
+    var isEncryptionFallbackActive: Boolean = false
+        private set
+
     private val prefs: SharedPreferences by lazy {
         try {
             val masterKey = MasterKey.Builder(appContext)
@@ -41,7 +44,8 @@ class EncryptedPreferencesManager private constructor(context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize EncryptedSharedPreferences, falling back to standard private prefs", e)
+            isEncryptionFallbackActive = true
+            Log.e(TAG, "CRITICAL: Failed to initialize EncryptedSharedPreferences, falling back to private prefs", e)
             appContext.getSharedPreferences(FALLBACK_PREFS_FILE, Context.MODE_PRIVATE)
         }
     }
@@ -230,19 +234,21 @@ class EncryptedPreferencesManager private constructor(context: Context) {
     }
 
     fun getRemainingLockoutSeconds(): Long {
-        val now = System.currentTimeMillis()
-        val lockoutUntil = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL, 0L)
-        return if (lockoutUntil > now) {
-            (lockoutUntil - now + 999) / 1000
-        } else {
-            0L
+        val now = SystemClock.elapsedRealtime()
+        val lockoutUntil = prefs.getLong(KEY_PIN_LOCKOUT_ELAPSED_UNTIL, 0L)
+        if (lockoutUntil <= 0L) return 0L
+        val remaining = lockoutUntil - now
+        // Guard against device reboot resetting elapsedRealtime()
+        if (remaining > MAX_LOCKOUT_MS) {
+            prefs.edit().remove(KEY_PIN_LOCKOUT_ELAPSED_UNTIL).apply()
+            return 0L
         }
+        return if (remaining > 0L) (remaining + 999L) / 1000L else 0L
     }
 
     fun setCustomPin(pin: String): Boolean {
-        if (pin.length !in 4..6) return false
-        val salt = getOrCreateSalt()
-        val hash = hashPin(pin, salt)
+        if (pin.length !in 4..6 || !pin.all { it.isDigit() }) return false
+        val hash = PinHasher.hashV2(pin)
         prefs.edit()
             .putString(KEY_CUSTOM_PIN_HASH, hash)
             .putInt(KEY_CUSTOM_PIN_LENGTH, pin.length)
@@ -262,20 +268,12 @@ class EncryptedPreferencesManager private constructor(context: Context) {
         }
 
         val storedHash = prefs.getString(KEY_CUSTOM_PIN_HASH, null) ?: return false
-        val salt = getOrCreateSalt()
-        val isPbkdf2 = storedHash.startsWith(PBKDF2_PREFIX)
-        val computedHash = if (isPbkdf2) hashPin(pin, salt) else legacyHashPin(pin, salt)
-
-        // Constant-time comparison to prevent timing attacks
-        val matches = MessageDigest.isEqual(
-            storedHash.toByteArray(Charsets.UTF_8),
-            computedHash.toByteArray(Charsets.UTF_8)
-        )
+        val matches = PinHasher.verify(pin, storedHash) { getOrCreateSalt() }
 
         if (matches) {
-            if (!isPbkdf2) {
-                // Transparently upgrade legacy SHA-256 PIN hash to PBKDF2
-                prefs.edit().putString(KEY_CUSTOM_PIN_HASH, hashPin(pin, salt)).apply()
+            if (!storedHash.startsWith(PinHasher.PBKDF2_V2_PREFIX)) {
+                // Transparently upgrade legacy SHA-256 or v1 PBKDF2 hash to v2 (100k iterations + per-PIN salt)
+                prefs.edit().putString(KEY_CUSTOM_PIN_HASH, PinHasher.hashV2(pin)).apply()
             }
             resetFailedPinAttempts()
             return true
@@ -290,14 +288,14 @@ class EncryptedPreferencesManager private constructor(context: Context) {
         val editor = prefs.edit().putInt(KEY_FAILED_PIN_ATTEMPTS, currentAttempts)
 
         val lockoutDurationMs = when {
-            currentAttempts >= 10 -> 60_000L // 60 seconds
-            currentAttempts >= 5 -> 30_000L  // 30 seconds
+            currentAttempts >= 10 -> MAX_LOCKOUT_MS // 60 seconds
+            currentAttempts >= 5 -> 30_000L         // 30 seconds
             else -> 0L
         }
 
         if (lockoutDurationMs > 0) {
-            val lockoutUntil = System.currentTimeMillis() + lockoutDurationMs
-            editor.putLong(KEY_PIN_LOCKOUT_UNTIL, lockoutUntil)
+            val lockoutUntil = SystemClock.elapsedRealtime() + lockoutDurationMs
+            editor.putLong(KEY_PIN_LOCKOUT_ELAPSED_UNTIL, lockoutUntil)
         }
         editor.apply()
     }
@@ -305,7 +303,7 @@ class EncryptedPreferencesManager private constructor(context: Context) {
     fun resetFailedPinAttempts() {
         prefs.edit()
             .remove(KEY_FAILED_PIN_ATTEMPTS)
-            .remove(KEY_PIN_LOCKOUT_UNTIL)
+            .remove(KEY_PIN_LOCKOUT_ELAPSED_UNTIL)
             .apply()
     }
 
@@ -374,25 +372,9 @@ class EncryptedPreferencesManager private constructor(context: Context) {
         return salt
     }
 
-    private fun hashPin(pin: String, salt: String): String {
-        val spec = PBEKeySpec(pin.toCharArray(), salt.toByteArray(Charsets.UTF_8), PBKDF2_ITERATIONS, PBKDF2_KEY_BITS)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val derived = factory.generateSecret(spec).encoded
-        return PBKDF2_PREFIX + derived.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun legacyHashPin(pin: String, salt: String): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        md.update(salt.toByteArray(Charsets.UTF_8))
-        val digest = md.digest(pin.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
     companion object {
         private const val TAG = "EncryptedPrefs"
-        private const val PBKDF2_PREFIX = "pbkdf2:"
-        private const val PBKDF2_ITERATIONS = 12_000
-        private const val PBKDF2_KEY_BITS = 256
+        private const val MAX_LOCKOUT_MS = 60_000L
         private const val PREFS_FILE_NAME = "samsung_oneui_applock_secure_prefs"
         private const val FALLBACK_PREFS_FILE = "samsung_oneui_applock_fallback_prefs"
 
@@ -408,7 +390,7 @@ class EncryptedPreferencesManager private constructor(context: Context) {
         private const val KEY_CUSTOM_PIN_LENGTH = "key_custom_pin_length"
         private const val KEY_PIN_SALT = "key_pin_salt"
         private const val KEY_FAILED_PIN_ATTEMPTS = "key_failed_pin_attempts"
-        private const val KEY_PIN_LOCKOUT_UNTIL = "key_pin_lockout_until"
+        private const val KEY_PIN_LOCKOUT_ELAPSED_UNTIL = "key_pin_lockout_elapsed_until"
         private const val KEY_USE_BIOMETRIC_CUSTOM_PIN = "key_use_biometric_custom_pin"
         private const val KEY_HIDE_LOCKED_APPS = "key_hide_locked_apps"
         private const val KEY_GUARD_PLAY_STORE = "key_guard_play_store"
@@ -423,5 +405,60 @@ class EncryptedPreferencesManager private constructor(context: Context) {
                 INSTANCE ?: EncryptedPreferencesManager(context).also { INSTANCE = it }
             }
         }
+    }
+}
+
+internal object PinHasher {
+    const val PBKDF2_V1_PREFIX = "pbkdf2:"
+    const val PBKDF2_V2_PREFIX = "pbkdf2v2:"
+    private const val PBKDF2_V1_ITERATIONS = 12_000
+    private const val PBKDF2_V2_ITERATIONS = 100_000
+    private const val PBKDF2_KEY_BITS = 256
+
+    fun hashV2(pin: String): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        val salt = bytes.joinToString("") { "%02x".format(it) }
+        val derived = pbkdf2(pin, salt, PBKDF2_V2_ITERATIONS)
+        return "$PBKDF2_V2_PREFIX$salt:$derived"
+    }
+
+    fun verify(pin: String, storedHash: String, legacySaltProvider: () -> String): Boolean {
+        val computedHash = when {
+            storedHash.startsWith(PBKDF2_V2_PREFIX) -> {
+                val payload = storedHash.removePrefix(PBKDF2_V2_PREFIX)
+                val parts = payload.split(":", limit = 2)
+                if (parts.size != 2) return false
+                val salt = parts[0]
+                "$PBKDF2_V2_PREFIX$salt:${pbkdf2(pin, salt, PBKDF2_V2_ITERATIONS)}"
+            }
+            storedHash.startsWith(PBKDF2_V1_PREFIX) -> {
+                val salt = legacySaltProvider()
+                "$PBKDF2_V1_PREFIX${pbkdf2(pin, salt, PBKDF2_V1_ITERATIONS)}"
+            }
+            else -> {
+                val salt = legacySaltProvider()
+                legacySha256(pin, salt)
+            }
+        }
+
+        return MessageDigest.isEqual(
+            storedHash.toByteArray(Charsets.UTF_8),
+            computedHash.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun pbkdf2(pin: String, salt: String, iterations: Int): String {
+        val spec = PBEKeySpec(pin.toCharArray(), salt.toByteArray(Charsets.UTF_8), iterations, PBKDF2_KEY_BITS)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val derived = factory.generateSecret(spec).encoded
+        return derived.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun legacySha256(pin: String, salt: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(salt.toByteArray(Charsets.UTF_8))
+        val digest = md.digest(pin.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 }

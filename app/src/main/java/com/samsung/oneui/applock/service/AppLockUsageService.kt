@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -25,6 +26,7 @@ import com.samsung.oneui.applock.data.model.LockDesignStyle
 import com.samsung.oneui.applock.data.model.RelockPolicy
 import com.samsung.oneui.applock.data.pref.EncryptedPreferencesManager
 import com.samsung.oneui.applock.ui.lock.LockOverlayActivity
+import com.samsung.oneui.applock.util.AppMetadataCache
 import com.samsung.oneui.applock.util.PermissionHelper
 import com.samsung.oneui.applock.util.SystemPackageFilter
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +75,8 @@ class AppLockUsageService : Service() {
 
     private var lastForegroundPackage: String? = null
     private var lastEventTimestamp: Long = 0L
+    private var lastInterceptedPackage: String? = null
+    private var lastInterceptedElapsedMs: Long = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -116,10 +120,11 @@ class AppLockUsageService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        // Observe locked packages
+        // Observe locked packages & pre-warm icon/label cache
         serviceScope.launch {
             prefsManager.lockedPackagesFlow.collectLatest { set ->
                 lockedPackagesSnapshot = set
+                AppMetadataCache.prewarmPackages(this@AppLockUsageService, set)
             }
         }
 
@@ -195,12 +200,16 @@ class AppLockUsageService : Service() {
         pollingJob = serviceScope.launch {
             Log.i(TAG, "Starting UsageStatsManager detection loop (Banking Friendly Mode)")
             while (isActive) {
-                try {
-                    detectForegroundApp()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error in usage stats detection loop", e)
+                if (lockedPackagesSnapshot.isNotEmpty()) {
+                    try {
+                        detectForegroundApp()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error in usage stats detection loop", e)
+                    }
+                    delay(90)
+                } else {
+                    delay(400)
                 }
-                delay(90)
             }
         }
     }
@@ -239,16 +248,24 @@ class AppLockUsageService : Service() {
             }
         }
 
-        // Fallback for screen wake-up directly into app without new resume event
+        // Fallback for screen wake-up directly into app without a fresh event in the last 2s
         if (latestPackage == null && lastForegroundPackage == null) {
-            val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 4000L, now)
-            latestPackage = stats?.maxByOrNull { it.lastTimeUsed }?.packageName
+            val wakeEvents = usageStatsManager.queryEvents(now - 30_000L, now)
+            val wakeEvent = UsageEvents.Event()
+            if (wakeEvents != null) {
+                while (wakeEvents.hasNextEvent()) {
+                    wakeEvents.getNextEvent(wakeEvent)
+                    if (wakeEvent.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                        latestPackage = wakeEvent.packageName
+                    }
+                }
+            }
         }
 
         val eventPackage = latestPackage ?: return
 
-        // Ignore our own package
-        if (eventPackage == packageName) {
+        // Ignore transient system UI without relocking active app
+        if (systemPackageFilter.isTransientSystemUi(eventPackage)) {
             return
         }
 
@@ -256,7 +273,7 @@ class AppLockUsageService : Service() {
             return
         }
 
-        // Ignore system packages & launchers
+        // Ignore launchers, but relock previous app if IMMEDIATE policy is active
         if (systemPackageFilter.isSystemOrIgnored(eventPackage)) {
             if (relockPolicy == RelockPolicy.IMMEDIATE && lastForegroundPackage != null && lastForegroundPackage != eventPackage) {
                 prefsManager.lockPackageSession(lastForegroundPackage!!)
@@ -279,11 +296,20 @@ class AppLockUsageService : Service() {
                 lastForegroundPackage = eventPackage
                 return
             }
+            lastForegroundPackage = eventPackage
             if (!PermissionHelper.isAppearOnTopGranted(this)) {
                 Log.w(TAG, "Cannot launch lock overlay for $eventPackage: Appear on Top permission not granted")
                 return
             }
-            lastForegroundPackage = eventPackage
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (LockOverlayActivity.isActiveFor(eventPackage) ||
+                (eventPackage == lastInterceptedPackage && (nowElapsed - lastInterceptedElapsedMs) < INTERCEPT_DEBOUNCE_MS)
+            ) {
+                return
+            }
+            lastInterceptedPackage = eventPackage
+            lastInterceptedElapsedMs = nowElapsed
+
             InstantShieldOverlay.show(this, lockDesignStyle)
             launchLockOverlay(eventPackage)
         } else {
@@ -343,6 +369,7 @@ class AppLockUsageService : Service() {
 
     companion object {
         private const val TAG = "AppLockUsageService"
+        private const val INTERCEPT_DEBOUNCE_MS = 350L
         private const val NOTIFICATION_ID = 2001
         private const val CHANNEL_ID = "app_lock_usage_channel"
 

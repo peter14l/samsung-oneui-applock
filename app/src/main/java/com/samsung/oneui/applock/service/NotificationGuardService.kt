@@ -98,12 +98,18 @@ class NotificationGuardService : NotificationListenerService() {
             targetPackage
         }
 
+        @Suppress("DEPRECATION")
+        val originalPriority = originalNotification.priority.coerceIn(
+            NotificationCompat.PRIORITY_MIN,
+            NotificationCompat.PRIORITY_HIGH
+        )
+
         val maskedNotification = NotificationCompat.Builder(this, AppLockApplication.NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_lock_badge)
             .setContentTitle(appName)
             .setContentText(getString(R.string.notification_masked_content))
             .setSubText(getString(R.string.app_name))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(originalPriority)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
